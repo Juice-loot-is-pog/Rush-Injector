@@ -22,9 +22,14 @@
 #include <regex>
 #include <optional>
 #include <fstream>
+#include <filesystem>
 #include "client_download.h"
 #include "dev_panel.h"
+#include "self_update.h"
 
+wxDEFINE_EVENT(EVT_RUSH_SELF_UPDATE_RELEASE, wxThreadEvent);
+wxDEFINE_EVENT(EVT_RUSH_SELF_UPDATE_PROGRESS, wxThreadEvent);
+wxDEFINE_EVENT(EVT_RUSH_SELF_UPDATE_FINISHED, wxThreadEvent);
 wxDEFINE_EVENT(EVT_RUSH_DOWNLOAD_PROGRESS, wxThreadEvent);
 wxDEFINE_EVENT(EVT_RUSH_DOWNLOAD_FINISHED, wxThreadEvent);
 wxDEFINE_EVENT(EVT_RUSH_UPDATE_CHECKED, wxThreadEvent);
@@ -67,37 +72,6 @@ wxIcon UpdateBadgeIcon() {
         "     ......     "
     };
     return wxIcon(pixels);
-}
-std::optional<bool> CheckInjectorUpdate() {
-    struct InternetCloser { void operator()(void* handle) const { if (handle) WinHttpCloseHandle(handle); } };
-    using Internet = std::unique_ptr<void,InternetCloser>;
-    Internet session(WinHttpOpen(L"Rush-Injector-Update",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0));
-    if (!session) return {};
-    WinHttpSetTimeouts(session.get(),3000,3000,3000,3000);
-    Internet connection(WinHttpConnect(session.get(),L"api.github.com",443,0));
-    if (!connection) return {};
-    Internet request(WinHttpOpenRequest(connection.get(),L"GET",L"/repos/Juice-loot-is-pog/Rush-Injector/releases/latest",
-        nullptr,nullptr,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE));
-    if (!request) return {};
-    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    if (!WinHttpSetOption(request.get(),WINHTTP_OPTION_REDIRECT_POLICY,&redirects,sizeof(redirects))) return {};
-    if (!WinHttpSendRequest(request.get(),nullptr,0,nullptr,0,0,0) || !WinHttpReceiveResponse(request.get(),nullptr)) return {};
-    DWORD status = 0, size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.get(),WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr) || status != 200) return {};
-    std::string body; char buffer[4096]; DWORD count;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (;;) {
-        if (std::chrono::steady_clock::now() > deadline || !WinHttpReadData(request.get(),buffer,sizeof(buffer),&count)) return {};
-        if (!count) break;
-        if (body.size() + count > 65536) return {};
-        body.append(buffer,count);
-    }
-    std::smatch match;
-    if (!std::regex_search(body,match,std::regex("\\\"tag_name\\\"\\s*:\\s*\\\"v?([0-9]{1,6})\\.([0-9]{1,6})\\.([0-9]{1,6})\\\""))) return {};
-    const std::array<int,3> latest{std::stoi(match[1]),std::stoi(match[2]),std::stoi(match[3])};
-    const std::string version = RUSH_INJECTOR_VERSION;
-    if (!std::regex_match(version,match,std::regex("([0-9]+)\\.([0-9]+)\\.([0-9]+)"))) return {};
-    return latest > std::array<int,3>{std::stoi(match[1]),std::stoi(match[2]),std::stoi(match[3])};
 }
 const wxColour BG(11, 12, 16), CARD(19, 20, 27), LINE(43, 44, 53);
 const wxColour FOREGROUND(235, 235, 242), MUTED(136, 140, 157);
@@ -793,34 +767,89 @@ cMain::cMain() : wxFrame(nullptr, wxID_ANY, "Rush Injector", wxDefaultPosition, 
         if (injectionBusy) {
             SetStatusText("A client load is still running. Wait for its result, then click Update again."); return;
         }
+        if (selfUpdating) {
+            selfUpdateThread.request_stop();
+            SetStatusText("Canceling the injector update..."); return;
+        }
         SetAutoInject(false);
-        HMODULE module = GetModuleHandleW(nullptr);
-        HRSRC resource = FindResourceW(module,MAKEINTRESOURCEW(209),RT_RCDATA);
-        HGLOBAL loaded = resource ? LoadResource(module,resource) : nullptr;
-        const void* bytes = loaded ? LockResource(loaded) : nullptr;
-        const DWORD size = resource ? SizeofResource(module,resource) : 0;
-        wxString temporary = wxFileName::CreateTempFileName("RushUpdater-");
-        if (temporary.empty() || !wxRenameFile(temporary,temporary + ".ps1")) {
-            SetStatusText("The updater temporary file could not be created."); return;
+        selfUpdating = true;
+        SetStatusText("Checking Rush Injector updates...");
+        if (selfUpdateThread.joinable()) selfUpdateThread.join();
+        selfUpdateThread = std::jthread([this](std::stop_token stop) {
+            auto release = FetchLatestInjectorRelease();
+            if (stop.stop_requested()) return;
+            auto* event = new wxThreadEvent(EVT_RUSH_SELF_UPDATE_RELEASE);
+            event->SetPayload(release);
+            wxQueueEvent(this,event);
+        });
+    });
+    Bind(EVT_RUSH_SELF_UPDATE_RELEASE,[this](wxThreadEvent& event) {
+        const auto release = event.GetPayload<std::optional<InjectorRelease>>();
+        const auto current = ParseInjectorVersion(RUSH_INJECTOR_VERSION);
+        if (!release || !current) {
+            selfUpdating = false;
+            SetStatusText("The update check failed. Check your connection and try again.");
+            wxMessageBox("Rush Injector could not check for updates. Check your connection and try again.",
+                "Rush Injector / Update",wxOK | wxICON_WARNING,this);
+            return;
         }
-        temporary += ".ps1";
-        wxFile script(temporary,wxFile::write);
-        if (!bytes || !size || !script.IsOpened() || script.Write(bytes,size) != size || !script.Close()) {
-            wxRemoveFile(temporary); SetStatusText("The updater could not be prepared."); return;
+        if (release->version <= *current) {
+            selfUpdating = false;
+            SetStatusText("Rush Injector is up to date.");
+            wxMessageBox("Rush Injector is up to date (" RUSH_INJECTOR_VERSION ").","Rush Injector / Update",wxOK | wxICON_INFORMATION,this);
+            return;
         }
-        auto quote = [](wxString value) { value.Replace("'","''"); return "'" + value + "'"; };
-        const wxString command = "& " + quote(temporary) + " -ParentId " + std::to_string(GetCurrentProcessId()) +
-            " -Target " + quote(wxStandardPaths::Get().GetExecutablePath());
-        // UTF-16 Base64 avoids shell interpretation of executable and temporary paths.
-        const wxString encoded = wxBase64Encode(command.wc_str(),command.length()*sizeof(wchar_t));
-        wchar_t systemDirectory[MAX_PATH]{};
-        GetSystemDirectoryW(systemDirectory,MAX_PATH);
-        const wxString powershell = wxString(systemDirectory) + "\\WindowsPowerShell\\v1.0\\powershell.exe";
-        const wxString arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
-        const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(static_cast<HWND>(GetHandle()),L"open",
-            powershell.wc_str(),arguments.wc_str(),nullptr,SW_HIDE));
-        if (result <= 32) { wxRemoveFile(temporary); SetStatusText("Windows could not start the updater."); }
-        else SetStatusText("Checking Rush Injector updates / see the update dialog.");
+        if (wxMessageBox("Rush Injector " + wxString(release->tag) + " is available. Download, update and restart?",
+                "Rush Injector / Update",wxYES_NO | wxICON_QUESTION,this) != wxYES) {
+            selfUpdating = false; SetStatusText(wxEmptyString); return;
+        }
+        if (downloading || injectionBusy) {
+            selfUpdating = false;
+            SetStatusText("Wait for the current client download or load to finish, then click Update again."); return;
+        }
+        SetStatusText("Downloading Rush Injector " + wxString(release->tag) + "...");
+        if (selfUpdateThread.joinable()) selfUpdateThread.join();
+        selfUpdateThread = std::jthread([this,release = *release](std::stop_token stop) {
+            std::vector<unsigned char> executable;
+            auto result = DownloadInjectorUpdate(release,executable,[this,&stop](size_t bytes) {
+                if (stop.stop_requested()) return false;
+                auto* progress = new wxThreadEvent(EVT_RUSH_SELF_UPDATE_PROGRESS);
+                progress->SetPayload(bytes); wxQueueEvent(this,progress);
+                return true;
+            });
+            if (result.error == ERROR_SUCCESS && !stop.stop_requested())
+                result = InstallInjectorUpdate(std::wstring(wxStandardPaths::Get().GetExecutablePath().wc_str()),executable);
+            else if (stop.stop_requested()) result = {ERROR_CANCELLED,L"Update canceled."};
+            auto* finished = new wxThreadEvent(EVT_RUSH_SELF_UPDATE_FINISHED);
+            finished->SetPayload(result);
+            wxQueueEvent(this,finished);
+        });
+    });
+    Bind(EVT_RUSH_SELF_UPDATE_PROGRESS,[this](wxThreadEvent& event) {
+        if (selfUpdating && !selfUpdateThread.get_stop_token().stop_requested())
+            SetStatusText(wxString::Format("Downloading injector update... %.1f MB",event.GetPayload<size_t>() / (1024.0 * 1024.0)));
+    });
+    Bind(EVT_RUSH_SELF_UPDATE_FINISHED,[this](wxThreadEvent& event) {
+        selfUpdating = false;
+        const auto result = event.GetPayload<SelfUpdateResult>();
+        if (result.error == ERROR_CANCELLED) { SetStatusText("Injector update canceled."); return; }
+        if (result.error != ERROR_SUCCESS) {
+            LogFailure("Injector update",result.error);
+            SetStatusText(wxString(result.message));
+            wxMessageBox("Update could not complete: " + wxString(result.message),"Rush Injector / Update",wxOK | wxICON_ERROR,this);
+            return;
+        }
+        const std::wstring path(wxStandardPaths::Get().GetExecutablePath().wc_str());
+        std::wstring commandLine = L"\"" + path + L"\"";
+        STARTUPINFOW startup{}; startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        const std::wstring directory = std::filesystem::path(path).parent_path().wstring();
+        if (!CreateProcessW(path.c_str(),commandLine.data(),nullptr,nullptr,FALSE,0,nullptr,directory.c_str(),&startup,&process)) {
+            wxMessageBox("The update was installed. Reopen Rush Injector to use the new version.","Rush Injector / Update",wxOK | wxICON_INFORMATION,this);
+        } else {
+            CloseHandle(process.hThread); CloseHandle(process.hProcess);
+        }
+        Close();
     });
     auto* discord = new RushButton(sidebar,wxID_ANY,"Discord"); nav->Add(discord,0,wxEXPAND | wxALL,FromDIP(14));
     discord->Bind(wxEVT_BUTTON,[this](wxCommandEvent&) {
@@ -978,6 +1007,7 @@ cMain::~cMain() {
     processTimer.Stop();
     if (updateCheckThread.joinable()) { updateCheckThread.request_stop(); updateCheckThread.join(); }
     if (downloadThread.joinable()) { downloadThread.request_stop(); downloadThread.join(); }
+    if (selfUpdateThread.joinable()) { selfUpdateThread.request_stop(); selfUpdateThread.join(); }
     openDialog->Destroy();
 }
 void cMain::SetStatusText(const wxString& text, int) {

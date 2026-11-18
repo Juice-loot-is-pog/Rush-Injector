@@ -10,7 +10,7 @@ if ($cmake) { $cmakePath = $cmake.Source } else {
 $build = Join-Path $PSScriptRoot 'out\build'
 & $cmakePath -S $PSScriptRoot -B $build -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=ON -DwxBUILD_SAMPLES=OFF -DwxBUILD_DEMOS=OFF
 if ($LASTEXITCODE) { throw 'Configuration failed.' }
-& $cmakePath --build $build --config Release --target mcbeDllInjector injector_tests font_tests auto_inject_tests download_tests discord_presence_tests --parallel 6
+& $cmakePath --build $build --config Release --target mcbeDllInjector injector_tests font_tests auto_inject_tests download_tests discord_presence_tests self_update_tests --parallel 6
 if ($LASTEXITCODE) { throw 'Build failed.' }
 if ($Test) {
     $ctest = Join-Path (Split-Path $cmakePath) 'ctest.exe'

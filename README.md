@@ -6,7 +6,7 @@ Official injector releases: https://github.com/Juice-loot-is-pog/Rush-Injector/r
 
 The **Update** button checks the latest official release. If a newer version is available, it asks to download, checks the SHA-256 checksum and Windows x64 headers, closes Rush, replaces the executable and restarts it. Turn off Auto Inject before updating. Updates require write access to the executable's folder. The update check runs in a separate Windows PowerShell process and reports errors in a dialog. Existing builds without this button need one manual download of 1.3.0.
 
-To publish a future injector update, change the version in both `CMakeLists.txt` and `src/update_injector.ps1`, run `./build.ps1 -Test`, then run `./download-service/publish_injector.ps1`. The publisher uploads the executable, checksum and corresponding source as a draft, then makes the release public after all uploads succeed. Keep injector releases separate from the client DLL repository.
+To publish a future injector update, change the version in `CMakeLists.txt` (the built-in updater reads it at compile time), run `./build.ps1 -Test`, then run `./download-service/publish_injector.ps1`. The publisher uploads the executable, checksum and corresponding source as a draft, then makes the release public after all uploads succeed. Keep injector releases separate from the client DLL repository.
 
 A Windows x64 Minecraft Bedrock DLL injector with a dark crimson interface and Rush artwork.
 Based on [ambiennt/MCBE-DLL-Injector](https://github.com/ambiennt/MCBE-DLL-Injector), licensed under GPL-3.0; upstream sources, bundled wxWidgets, and license notices are retained.

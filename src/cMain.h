@@ -24,6 +24,8 @@ public:
     std::jthread reportingThread;
     std::jthread updateCheckThread;
     std::jthread clientCheckThread;
+    std::jthread selfUpdateThread;
+    bool selfUpdating = false;
     bool clientCheckBusy = false;
     bool clientUpdateAvailable = false;
     bool injectorUpdateAvailable = false;

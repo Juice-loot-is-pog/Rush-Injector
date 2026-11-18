@@ -5,6 +5,7 @@ discord_presence.cpp
 config.cpp      
 fontloader.cpp
 client_download.cpp
+self_update.cpp
 FixFilePerms.cpp
 inject.cpp
 pch.cpp

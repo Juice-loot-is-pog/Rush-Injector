@@ -23,8 +23,6 @@ $root = Split-Path $PSScriptRoot
 $versionMatch = [regex]::Match((Get-Content -Raw (Join-Path $root 'CMakeLists.txt')), 'project\(mcbeDllInjector VERSION ([0-9]+\.[0-9]+\.[0-9]+)\)')
 if (!$versionMatch.Success) { throw 'Could not determine injector version.' }
 $version = $versionMatch.Groups[1].Value
-$updateScript = Get-Content -Raw (Join-Path $root 'src\update_injector.ps1')
-if (!$updateScript.Contains("[version]'$version'")) { throw 'Updater and project versions must match before publishing.' }
 $exe = Join-Path $root 'out\build\Release\Rush Injector.exe'
 $checksum = Join-Path $root 'out\build\Release\Rush-Injector.exe.sha256'
 [IO.File]::WriteAllText($checksum, (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant())
