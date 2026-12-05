@@ -6,6 +6,9 @@
 #include <tuple>
 #include <vector>
 #include <utility>
+#include <cwchar>
+#include <algorithm>
+#pragma comment(lib, "version.lib")
 
 namespace {
 constexpr DWORD injectionAccess = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
@@ -94,6 +97,41 @@ std::vector<ProcessCandidate> listProcesses(const wchar_t* procName) {
         }
     } while (Process32NextW(snapshot.value, &entry));
     return candidates;
+}
+// The game's file version, plus the PE timestamp and image size that the client
+// compares against its own target build before installing any hooks.
+std::wstring imageDetails(DWORD pid) {
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    std::vector<wchar_t> path(32768);
+    DWORD size = static_cast<DWORD>(path.size());
+    if (!process.value || !QueryFullProcessImageNameW(process.value, 0, path.data(), &size))
+        return L",version=unknown,image=unknown";
+    std::wstring details = L",version=";
+    DWORD ignored = 0, versionSize = GetFileVersionInfoSizeW(path.data(), &ignored);
+    std::vector<BYTE> version(versionSize);
+    VS_FIXEDFILEINFO* fixed = nullptr;
+    UINT fixedSize = 0;
+    if (versionSize && GetFileVersionInfoW(path.data(), 0, versionSize, version.data()) &&
+        VerQueryValueW(version.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixedSize) && fixed && fixedSize >= sizeof(*fixed))
+        details += std::to_wstring(HIWORD(fixed->dwFileVersionMS)) + L"." + std::to_wstring(LOWORD(fixed->dwFileVersionMS)) + L"." +
+            std::to_wstring(HIWORD(fixed->dwFileVersionLS)) + L"." + std::to_wstring(LOWORD(fixed->dwFileVersionLS));
+    else details += L"unknown";
+    details += L",image=";
+    Handle file(CreateFileW(path.data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    BYTE header[4096]{};
+    DWORD read = 0;
+    if (file.value == INVALID_HANDLE_VALUE || !ReadFile(file.value, header, sizeof(header), &read, nullptr))
+        return details + L"unknown";
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(header);
+    if (read < sizeof(*dos) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        static_cast<DWORD>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > read) return details + L"unknown";
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(header + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return details + L"unknown";
+    wchar_t stamp[9]{};
+    swprintf_s(stamp, L"%08X", nt->FileHeader.TimeDateStamp);
+    return details + L"0x" + stamp + L":" + std::to_wstring(nt->OptionalHeader.SizeOfImage);
 }
 void probeProcess(ProcessCandidate& candidate) {
     ensureDebugPrivilege();
@@ -205,6 +243,7 @@ std::wstring DescribeProcessCandidates(const wchar_t* procName) {
         details += L" | pid=" + std::to_wstring(candidate.pid) + L",threads=" + std::to_wstring(candidate.threads) +
             L",parent=" + std::to_wstring(candidate.parentPid) + L",access=" + std::to_wstring(candidate.accessError) + L",ageSeconds=";
         details += candidate.created ? std::to_wstring((ticks - candidate.created) / 10000000) : L"unknown";
+        details += imageDetails(candidate.pid);
     }
     return details;
 }
@@ -290,5 +329,42 @@ DWORD performInjection(DWORD procId, const wchar_t* dllPath, const wchar_t** fai
     VirtualFreeEx(process.value, remotePath, 0, MEM_RELEASE);
     // HMODULE is 64-bit but thread exit codes are DWORDs. Verify via enumeration.
     stage(L"Verify DLL appears in target module list");
-    return isLoaded(process.value, procId, path) ? ERROR_SUCCESS : ERROR_DLL_INIT_FAILED;
+    if (isLoaded(process.value, procId, path)) return ERROR_SUCCESS;
+    DWORD loaderExit = 0;
+    if (GetExitCodeThread(thread.value, &loaderExit)) stage(MissingModuleStage(loaderExit));
+    return ERROR_DLL_INIT_FAILED;
+}
+bool ClientLogReportsUnsupportedGame(const std::wstring& appData, ULONGLONG maxAgeSeconds) {
+    if (appData.empty()) return false;
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const ULONGLONG ticks = (ULONGLONG(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    for (const wchar_t* edition : {L"Alpha", L"Beta"}) {
+        const std::wstring path = appData + L"\\Rush\\" + edition + L"\\logs\\latest.log";
+        Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        FILETIME written{};
+        LARGE_INTEGER size{};
+        if (file.value == INVALID_HANDLE_VALUE || !GetFileTime(file.value, nullptr, nullptr, &written) ||
+            !GetFileSizeEx(file.value, &size)) continue;
+        // Only a log from this attempt counts; an old session may predate a game update.
+        const ULONGLONG modified = (ULONGLONG(written.dwHighDateTime) << 32) | written.dwLowDateTime;
+        if (modified > ticks + 50000000 || ticks - std::min(ticks, modified) > maxAgeSeconds * 10000000) continue;
+        // The client stops right after this check, so it sits near the end of the log.
+        LARGE_INTEGER start{};
+        start.QuadPart = size.QuadPart > 65536 ? size.QuadPart - 65536 : 0;
+        std::string text(static_cast<size_t>(size.QuadPart - start.QuadPart), '\0');
+        DWORD read = 0;
+        if (!SetFilePointerEx(file.value, start, nullptr, FILE_BEGIN) ||
+            !ReadFile(file.value, text.data(), static_cast<DWORD>(text.size()), &read, nullptr)) continue;
+        text.resize(read);
+        if (text.find("Unsupported Minecraft image") != std::string::npos) return true;
+    }
+    return false;
+}
+const wchar_t* MissingModuleStage(DWORD loaderExit) {
+    // The exit code is the low half of the HMODULE LoadLibraryW returned. A module based
+    // exactly on a 4 GB boundary would also read as zero, but DLL bases rarely are.
+    return loaderExit ? L"Verify DLL appears in target module list / client loaded, then unloaded itself"
+                      : L"Verify DLL appears in target module list / LoadLibraryW returned no module";
 }

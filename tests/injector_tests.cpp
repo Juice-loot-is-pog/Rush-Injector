@@ -3,6 +3,7 @@
 #include <string>
 #include <filesystem>
 #include <fstream>
+#include <chrono>
 #include <TlHelp32.h>
 
 int wmain(int argc, wchar_t** argv) {
@@ -55,6 +56,39 @@ int wmain(int argc, wchar_t** argv) {
     check(processes.find(L"processDiag=v1 | candidates=2") != std::wstring::npos &&
         processes.find(L"pid=" + std::to_wstring(child.dwProcessId) + L",threads=") != std::wstring::npos &&
         processes.find(L",access=0,ageSeconds=") != std::wstring::npos,"process diagnostics list every candidate");
+    {
+        // Both candidates run this test's own image, so its headers are the expected values.
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleW(nullptr));
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const BYTE*>(dos) + dos->e_lfanew);
+        wchar_t stamp[9]{};
+        swprintf_s(stamp, L"%08X", nt->FileHeader.TimeDateStamp);
+        const std::wstring image = L",image=0x" + std::wstring(stamp) + L":" + std::to_wstring(nt->OptionalHeader.SizeOfImage);
+        check(processes.find(L",version=") != std::wstring::npos && processes.find(image) != std::wstring::npos,
+            "process diagnostics record the game image the client checks");
+    }
+    {
+        // A throwaway APPDATA holding client logs, like %APPDATA%\Rush\<edition>\logs.
+        const auto appData = std::filesystem::temp_directory_path() / (L"rush-log-test-" + std::to_wstring(GetCurrentProcessId()));
+        const auto write = [&](const wchar_t* edition, const char* text) {
+            std::filesystem::create_directories(appData / L"Rush" / edition / L"logs");
+            std::ofstream(appData / L"Rush" / edition / L"logs" / L"latest.log", std::ios::binary | std::ios::trunc) << text;
+        };
+        check(!ClientLogReportsUnsupportedGame(appData.wstring(),60) && !ClientLogReportsUnsupportedGame(L"",60),"no client log means no version verdict");
+        write(L"Alpha","[INFO] Minecraft 1.26.6501.0 image verified\n");
+        check(!ClientLogReportsUnsupportedGame(appData.wstring(),60),"supported game is not reported");
+        write(L"Beta","[ERROR] [hook_manager.cpp:87] Unsupported Minecraft image; this Rush build targets 1.26.6501.0\n");
+        check(ClientLogReportsUnsupportedGame(appData.wstring(),60),"fresh Beta log reports unsupported game");
+        const auto stale = std::filesystem::last_write_time(appData / L"Rush" / L"Beta" / L"logs" / L"latest.log") - std::chrono::minutes(5);
+        std::filesystem::last_write_time(appData / L"Rush" / L"Beta" / L"logs" / L"latest.log", stale);
+        check(!ClientLogReportsUnsupportedGame(appData.wstring(),60),"old session log is ignored");
+        std::string padded(200000,'x'); padded += "\nUnsupported Minecraft image; this Rush build targets 1.26.6501.0\n";
+        write(L"Alpha",padded.c_str());
+        check(ClientLogReportsUnsupportedGame(appData.wstring(),60),"version error found at the end of a long log");
+        std::error_code ignored;
+        std::filesystem::remove_all(appData, ignored);
+    }
+    check(std::wstring(MissingModuleStage(0x10000)).find(L"unloaded itself") != std::wstring::npos &&
+        std::wstring(MissingModuleStage(0)).find(L"LoadLibraryW returned no module") != std::wstring::npos,"missing module stage reflects loader result");
     std::wstring eventName = L"Local\\RushLoaded-" + std::to_wstring(child.dwProcessId);
     HANDLE loaded = CreateEventW(nullptr,TRUE,FALSE,eventName.c_str());
     // A Unicode path beyond the original MAX_PATH-byte allocation exercises the bug.
@@ -80,7 +114,11 @@ int wmain(int argc, wchar_t** argv) {
     check(result == ERROR_SUCCESS,"load DLL using long Unicode path");
     check(WaitForSingleObject(loaded,1000) == WAIT_OBJECT_0,"DLL_PROCESS_ATTACH executed in host");
     check(performInjection(child.dwProcessId,dll.c_str()) == ERROR_SUCCESS,"already loaded DLL");
-    check(performInjection(child.dwProcessId,argv[2]) == ERROR_DLL_INIT_FAILED,"DLL initialization failure reported");
+    {
+        const wchar_t* rejectStage=nullptr;
+        check(performInjection(child.dwProcessId,argv[2],&rejectStage) == ERROR_DLL_INIT_FAILED &&
+            rejectStage && std::wstring(rejectStage) == MissingModuleStage(0),"DllMain rejection reported as a failed load");
+    }
     auto invalid = folder / L"invalid.dll";
     { std::ofstream file(invalid); file << "not a PE image"; }
     check(performInjection(child.dwProcessId,invalid.c_str()) == ERROR_BAD_EXE_FORMAT,"invalid PE rejected");

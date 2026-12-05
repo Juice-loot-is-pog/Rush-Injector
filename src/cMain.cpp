@@ -1126,14 +1126,26 @@ void cMain::OnInjectButtonExecute(wxCommandEvent&, cMain& ref, bool interactive)
         const wxString channel=interactive ? "Manual injection" : ref.loadedBeta ? "Beta injection" : "Auto injection";
         const bool processAccessDenied = result == ERROR_ACCESS_DENIED &&
             std::wstring(failureStage) == L"OpenProcess / Minecraft process access";
+        const bool clientUnloaded = std::wstring(failureStage) == MissingModuleStage(1);
+        const bool unsupportedGame = clientUnloaded &&
+            ClientLogReportsUnsupportedGame(_wgetenv(L"APPDATA") ? std::wstring(_wgetenv(L"APPDATA")) : std::wstring{}, 60);
         wxString context = channel+" / "+wxString(failureStage)+wxString::Format(" / PID=%lu",pid);
         context += " | " + wxString(DescribeProcessAccess(pid));
         context += " | " + wxString(DescribeProcessCandidates(ref.txt_ProcName->GetValue().wc_str()));
+        if (unsupportedGame) context += " | client=unsupported-minecraft";
         LogFailure(context,result);
         ref.SetStatusText("Injection failed / Windows error " + std::to_string(result));
+        if (unsupportedGame) {
+            ref.SetStatusText("Rush does not support this Minecraft version / update your game.");
+            wxMessageBox("Rush supports the latest version of Minecraft. Make sure your game is up to date, then try again.",
+                "Rush Injector / Update Minecraft",wxOK | wxICON_INFORMATION,&ref);
+            return;
+        }
         if (!interactive) {
             if (processAccessDenied)
                 ref.SetStatusText("Minecraft access denied / open Failure log for diagnostics.");
+            else if (clientUnloaded)
+                ref.SetStatusText("Rush client unloaded itself / check that Minecraft matches the client version.");
             else ref.SetStatusText("Inject Rush failed / Windows error " + std::to_string(result) + " / toggle Inject Rush to retry.");
             return;
         }
@@ -1142,7 +1154,8 @@ void cMain::OnInjectButtonExecute(wxCommandEvent&, cMain& ref, bool interactive)
             nullptr,result,0,reinterpret_cast<LPWSTR>(&message),0,nullptr);
         wxString details = message ? wxString(message) : wxString("Unknown Windows error.");
         if (message) LocalFree(message);
-        if (result == ERROR_DLL_INIT_FAILED) details += "\nCheck DLL dependencies, folder permissions, and DllMain initialization.";
+        if (clientUnloaded) details += "\nThe client loaded, then unloaded itself. This usually means it does not support this Minecraft version. Its own log gives the reason.";
+        else if (result == ERROR_DLL_INIT_FAILED) details += "\nCheck DLL dependencies, folder permissions, and DllMain initialization.";
         if (result == ERROR_BAD_EXE_FORMAT) details += "\nUse an x64 DLL and an x64 Minecraft process.";
         if (result == ERROR_PARTIAL_COPY) details += "\nMinecraft may still be starting or closing. Wait for the main menu, or restart the game, then try again.";
         if (processAccessDenied) details += "\nWindows denied access to Minecraft. Process access diagnostics were saved to the failure log.";
