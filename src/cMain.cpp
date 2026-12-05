@@ -40,6 +40,35 @@ namespace {
 wxString FailureLogPath() {
     return wxStandardPaths::Get().GetUserLocalDataDir()+"\\failure.log";
 }
+// Cached client DLLs live under %LOCALAPPDATA%\<app>\client (and \beta-client). A DLL
+// stays locked while Minecraft has it mapped, so DeleteFileW just fails and leaves that
+// one behind; everything not currently in use is removed. Call it on startup to clear
+// anything a previous run could not delete because the injector closed before the game.
+void SweepClientCache(const std::wstring& directory) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(directory,ec)) {
+        if (ec || !entry.is_regular_file(ec)) continue;
+        const std::wstring name = entry.path().filename().wstring();
+        if (name.starts_with(L"RushClient-") || name.find(L".part.") != std::wstring::npos)
+            DeleteFileW(entry.path().c_str());
+    }
+}
+// Minecraft releases the mapped client DLL when it exits, so wait on the process and
+// delete the file afterwards. The thread is detached so it never blocks the injector
+// from closing, and anything it cannot finish the next startup sweep clears.
+void DeleteClientAfterExit(DWORD pid, std::wstring path) {
+    const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!process) return;
+    std::thread([process, path = std::move(path)]() {
+        WaitForSingleObject(process, INFINITE);
+        CloseHandle(process);
+        std::error_code ec;
+        for (int attempt = 0; attempt < 40 && std::filesystem::exists(path,ec); ++attempt) {
+            if (DeleteFileW(path.c_str())) break;
+            Sleep(250);  // The unmap can briefly lag the process exit; retry for a few seconds.
+        }
+    }).detach();
+}
 bool LogFailure(const wxString& stage, DWORD error, DWORD http = 0, const std::wstring& requestId = {}, const std::wstring& category = {}) {
     const wxString path=FailureLogPath();
     wxFileName::Mkdir(wxFileName(path).GetPath(),wxS_DIR_DEFAULT,wxPATH_MKDIR_FULL);
@@ -992,6 +1021,9 @@ cMain::cMain() : wxFrame(nullptr, wxID_ANY, "Rush Injector", wxDefaultPosition, 
     Bind(wxEVT_TIMER,[this](wxTimerEvent&) { CheckClientUpdate(); },clientUpdateTimer.GetId());
     clientUpdateTimer.Start(300000);
     CheckClientUpdate();
+    const wxString localData = wxStandardPaths::Get().GetUserLocalDataDir();
+    SweepClientCache((localData + "\\client").ToStdWstring());
+    SweepClientCache((localData + "\\beta-client").ToStdWstring());
     processTimer.Start(2000); RefreshProcess(); Centre();
 }
 WXLRESULT cMain::MSWWindowProc(WXUINT message, WXWPARAM wParam, WXLPARAM lParam) {
@@ -1023,7 +1055,15 @@ void cMain::RefreshProcess() {
     RefreshStatus();
     if (!IsEnabled() || injectionBusy) return;
     const std::wstring& path = automaticDllPath;
-    if (autoInject.Observe(pid, wxFileName::FileExists(path) ? path : std::wstring{})) {
+    const bool cacheMissing = !path.empty() && !wxFileName::FileExists(path);
+    // The client was deleted when the last session closed. If Inject Rush is still on and a
+    // game is running, fetch it again so this launch gets injected. One attempt per game so a
+    // download that keeps failing does not retry every poll.
+    if (autoInject.Enabled() && pid && !downloading && cacheMissing) {
+        if (gamePid != redownloadPid) { redownloadPid = gamePid; RedownloadClient(); }
+        return;
+    }
+    if (autoInject.Observe(pid, cacheMissing ? std::wstring{} : path)) {
         wxCommandEvent event;
         OnInjectButtonExecute(event, *this, false);
     }
@@ -1109,6 +1149,9 @@ void cMain::OnInjectButtonExecute(wxCommandEvent&, cMain& ref, bool interactive)
         wxMessageBox(details,"Rush Injector / Load failed",wxOK | wxICON_ERROR,&ref); return;
     }
     ref.gamePid = ref.loadedPid = pid;
+    // The downloaded client sits in the cache only while Minecraft has it loaded; remove it
+    // once the game closes. A file the user chose themselves (interactive) is left alone.
+    if (!interactive) DeleteClientAfterExit(pid, path);
     ref.SetStatusText(wxEmptyString); ref.RefreshStatus();
     if (!interactive) {
         std::wstring reportingKey;
@@ -1311,6 +1354,16 @@ void cMain::ToggleAutoInject() {
         if (!ConfigureDownload() || !ReadDownloadKey(Globals::DOWNLOAD_URL,key)) return;
     }
     if(publicAlpha) {SecureZeroMemory(key.data(),key.size()*sizeof(wchar_t));key.clear();}
+    BeginClientDownload(Globals::DOWNLOAD_URL,std::move(key),false);
+}
+void cMain::RedownloadClient() {
+    // Re-fetch the cached client that was deleted after the previous session, reusing the
+    // saved endpoint and key. BeginClientDownload leaves Inject Rush on, so the next process
+    // poll injects once the file is back.
+    if (downloading || injectionBusy || Globals::DOWNLOAD_URL.empty()) return;
+    std::wstring key;
+    const bool publicAlpha = PublicClientEndpoint(Globals::DOWNLOAD_URL);
+    if (!publicAlpha && !ReadDownloadKey(Globals::DOWNLOAD_URL,key)) return;
     BeginClientDownload(Globals::DOWNLOAD_URL,std::move(key),false);
 }
 void cMain::InjectBeta() {

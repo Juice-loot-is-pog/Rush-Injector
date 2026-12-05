@@ -225,11 +225,17 @@ static ClientDownloadResult DownloadClientOnce(const std::wstring& endpoint, con
         if (existing && existing.tellg() == static_cast<std::streamoff>(bytes.size())) {
             existing.seekg(0); std::vector<unsigned char> cached(bytes.size());
             existing.read(reinterpret_cast<char*>(cached.data()),static_cast<std::streamsize>(cached.size()));
-            if (existing && ValidateClientDownload(cached,hash))
+            if (existing && ValidateClientDownload(cached,hash)) {
+                // Hidden + system keeps the cached client out of Explorer even when "show
+                // hidden files" is on, so a buyer cannot casually copy it off disk.
+                SetFileAttributesW(target.c_str(),FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
                 return {ERROR_SUCCESS,L"Client downloaded and verified.",target.wstring(),0,{},{},hash};
+            }
         }
     }
     auto temporary = target; temporary += L".part." + std::to_wstring(GetCurrentProcessId());
+    // Clear any attributes on a stale copy so the replacing move is not denied.
+    SetFileAttributesW(target.c_str(),FILE_ATTRIBUTE_NORMAL);
     {
         std::ofstream file(temporary,std::ios::binary | std::ios::trunc);
         file.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size())); file.close();
@@ -238,6 +244,7 @@ static ClientDownloadResult DownloadClientOnce(const std::wstring& endpoint, con
     if (!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DWORD error = GetLastError(); std::filesystem::remove(temporary,ec); return Fail(error,L"The client cache could not be updated.");
     }
+    SetFileAttributesW(target.c_str(),FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
     return {ERROR_SUCCESS,L"Client downloaded and verified.",target.wstring(),0,{},{},hash};
 }
 std::wstring ErrorResponseDetail(const std::string& body) {

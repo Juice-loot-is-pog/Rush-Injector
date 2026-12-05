@@ -20,6 +20,7 @@ public:
     bool loadedBeta = false;
     DWORD gamePid = 0;
     DWORD loadedPid = 0;
+    DWORD redownloadPid = 0;
     std::jthread downloadThread;
     std::jthread reportingThread;
     std::jthread updateCheckThread;
@@ -60,6 +61,7 @@ public:
     void CheckClientUpdate();
     void RefreshUpdatePing();
     void ToggleAutoInject();
+    void RedownloadClient();
     void InjectBeta();
     void BeginClientDownload(const std::wstring& endpoint,std::wstring key,bool beta);
     void FinishDownload(const ClientDownloadResult& result);
