@@ -1,0 +1,4 @@
+- Pipe the private key file directly into the CLI rather than printing or pasting it into chat.
+- Deploy the tested service code before using the `BETA_ACCESS_POLICY` setting.
+- To publish an injector update, change the version in `CMakeLists.txt`, run `./build.ps1 -Test`, then run `./download-service/publish_injector.ps1`.
+- Keep injector releases separate from the client DLL repository.
