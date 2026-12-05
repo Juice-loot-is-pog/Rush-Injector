@@ -1,5 +1,7 @@
 # Beta service
 
+Owner emergency access policy: see [BETA-ACCESS-CONTROL.md](BETA-ACCESS-CONTROL.md).
+
 Deploy `schema.sql` to a Cloudflare D1 database and bind it as `BETA_DB`.
 Set Worker secrets `ADMIN_USERNAME` and `ADMIN_KEY_HASH` (SHA-256 of a randomly generated 32-byte or longer administrator key).
 Keep the plaintext administrator key outside the executable and repository. Admin calls use HTTPS with `X-Admin-Username` and `Authorization: Bearer <key>`.
@@ -27,3 +29,23 @@ Beta access requires a matching `X-Device-Hash` on downloads, digest checks and 
 Injection counts are reports from authenticated clients, not independent proof of injection, and can be falsified by a key holder. The new native build posts successful Auto Inject loads to `POST /injection` with a fresh UUID `Idempotency-Key`; the service records only channel and server timestamp, not usernames or process details. Historical/manual injections and older injector builds are not counted. Developer statistics use `client_reports`, not the older beta-only `injection_events` table.
 
 The native suit-and-tie header button opens the developer panel inside the main window. Login verifies credentials at `/admin/stats`; every later request independently verifies them again. Credentials are retained only in process memory until sign-out or close, with no embedded secret or automatic credential-file loading. This is credential authentication, not a short-lived server session. The generated owner credential remains in its Windows-user-encrypted local credential file. Client publishing opens GitHub's authenticated upload workflow; the read-only service token has no publishing permission.
+
+## Shared Schematics (`shared_schematics.mjs`)
+
+Every route needs an active Beta key (`Authorization: Bearer <key>` + bound `X-Device-Hash`). Tables: `shared_schematics`, `shared_schematic_members` in `schema.sql`.
+
+- `POST /schem/share` JSON `{name, ext, file (base64, 1.5 MB max), placement {x,y,z,rotation,mirrorX,mirrorZ}, world, player}` → 201 share state with `code` (`ABC-DEF`). A key keeps at most 3 shares; shares idle 7 days are deleted.
+- `POST /schem/<code>/sync` JSON `{player, placement?, file?, ext?, name?, world?}` → share state. Heartbeat for everyone; only the owner may send placement/file/world (members get 403).
+- `GET /schem/<code>/file` → the schematic bytes (`X-File-Rev` header).
+- `POST /schem/<code>/leave` → members leave; the owner closes the share.
+
+Share state: `{code, name, ext, owner, you_own, rev, file_rev, placement, world, updated_at, members:[{player, owner, seen_seconds_ago}]}` (members seen in the last 60 s).
+
+## Rush Chat (`rush_chat.mjs`)
+
+Cross-server chat between Rush players. Beta clients send their key (same headers as above) and choose their name; a name starting "Rush User" is replaced by the account name. Alpha clients send no key, only `X-Rush-Session` (32 hex, random per Rush load) and get the name `Rush User#<tag>` (`tag`: three digits from the client); for them the table keeps only hashes of the session (`key_id`) and of the IP (`rate_key`, what guest rate limits count). Table: `rush_chat_messages` in `schema.sql`.
+
+- `POST /chat/send` JSON `{text, name? (Beta), tag? (Alpha), channel?}` → 201 `{id, channel, name, text, at, you}`. Text is cleaned (control characters, `§` colour codes and invisible direction characters removed, whitespace collapsed) and cut to 256 characters; name to 32 (default: the key's account name). Channel: 1–24 of `a-z 0-9 - _`, default `global`. Rate limit per Beta key, or per IP for Alpha guests: 5 per 10 s and 20 per minute (429).
+- `GET /chat/poll?channel=<name>&since=<id>` → `{channel, latest, more, messages:[...]}` oldest first, at most 50 newer than `since`; poll again from `latest`. Without `since`, the newest 20 (history on connect).
+- Messages are kept 24 h and at most 300 per channel (cleaned up on send).
+

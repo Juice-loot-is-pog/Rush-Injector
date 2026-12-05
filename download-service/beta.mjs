@@ -1,5 +1,6 @@
 import {validAlphaKey} from './download_auth.mjs';
 import {patreonKeyMessage} from './patreon.mjs';
+import {withGrant} from './grant_signing.mjs';
 const encode = new TextEncoder();
 const digest = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encode.encode(value))), b => b.toString(16).padStart(2,'0')).join('');
 const json = (value, status = 200) => Response.json(value, {status, headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
@@ -7,9 +8,27 @@ const bearer = request => /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(request.header
 const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2,'0')).join('');
 const usernameValid = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,48}$/.test(value);
 const keyIdValid = value => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+// Private Worker setting, never a client-side password or hidden executable command.
+export function betaAccessDenied(request, env) {
+  if (!env.BETA_ACCESS_POLICY) return null;
+  let policy;
+  try {
+    policy = JSON.parse(env.BETA_ACCESS_POLICY);
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy) ||
+        (policy.disabled !== undefined && typeof policy.disabled !== 'boolean') ||
+        (policy.blocked_versions !== undefined && (!Array.isArray(policy.blocked_versions) ||
+          policy.blocked_versions.some(v => typeof v !== 'string' || !v || v.length > 80)))) throw Error();
+  } catch { return json({error:'Beta access policy configuration is invalid'},503); }
+  if (policy.disabled) return json({error:'Rush Beta access is temporarily disabled by the owner.'},403);
+  const version = request.headers.get('X-Rush-Version') || '';
+  if (policy.blocked_versions?.includes(version))
+    return json({error:'This Rush Beta release has been disabled. Download the current official release.'},403);
+  return null;
+}
 // "Lifetime" keys expire at the end of year 9999 (ms), so every expiry check keeps working unchanged.
 export const LIFETIME_EXPIRES_AT = Date.UTC(9999, 11, 31, 23, 59, 59);
 export async function activeBetaKey(request, env) {
+  if (betaAccessDenied(request,env)) return null;
   const key = bearer(request);
   const device=request.headers.get('X-Device-Hash');
   if (!key || !env.BETA_DB || !/^[a-f0-9]{64}$/.test(device||'')) return null;
@@ -25,6 +44,10 @@ export async function betaRoutes(request, env) {
   if (new URL(request.url).protocol !== 'https:') return json({error:'HTTPS required'},400);
   if (!env.BETA_DB) return json({error:'Beta storage not configured'},503);
   try {
+    if (path.startsWith('/beta/')) {
+      const denied = betaAccessDenied(request,env);
+      if (denied) return denied;
+    }
     if(path==='/beta/login' && request.method==='POST') {
       const key=bearer(request),username=request.headers.get('X-Beta-Username'),device=request.headers.get('X-Device-Hash');
       if(!key || !usernameValid(username) || !/^[a-f0-9]{64}$/.test(device||'')) return json({error:'Valid username, secret beta key and device identity required'},400);
@@ -34,7 +57,7 @@ export async function betaRoutes(request, env) {
       await env.BETA_DB.prepare('INSERT OR IGNORE INTO beta_devices(key_id,device_hash,bound_at) VALUES(?,?,?)').bind(account.id,device,Date.now()).run();
       const verified=await activeBetaKey(request,env);
       if(!verified) return json({error:'This key is bound to another device. Ask a developer to reset it.'},403);
-      return json({...verified,status:'active',time_left_seconds:Math.max(0,Math.floor((verified.expires_at-Date.now())/1000))});
+      return json(await withGrant(request,env,{...verified,status:'active',time_left_seconds:Math.max(0,Math.floor((verified.expires_at-Date.now())/1000))},verified.username));
     }
     if(path==='/injection') {
       if(request.method!=='POST') return json({error:'Use POST'},405);
@@ -160,7 +183,7 @@ export async function betaRoutes(request, env) {
     }
     const account=await activeBetaKey(request,env);
     if (!account) return json({error:await patreonKeyMessage(env,bearer(request)) || 'Beta key expired, revoked, suspended, or invalid'},401);
-    if (path==='/beta/status' && request.method==='GET') return json({...account,status:'active',time_left_seconds:Math.max(0,Math.floor((account.expires_at-Date.now())/1000))});
+    if (path==='/beta/status' && request.method==='GET') return json(await withGrant(request,env,{...account,status:'active',time_left_seconds:Math.max(0,Math.floor((account.expires_at-Date.now())/1000))},account.username));
     if (path==='/beta/injection' && request.method==='POST') {
       const id=request.headers.get('Idempotency-Key');
       if (!id || !/^[a-f0-9-]{36}$/i.test(id)) return json({error:'A UUID Idempotency-Key is required'},400);

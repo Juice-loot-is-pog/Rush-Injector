@@ -1,5 +1,7 @@
 import {betaRoutes, activeBetaKey} from './beta.mjs';
 import {patreonRoutes} from './patreon.mjs';
+import {sharedSchematicRoutes} from './shared_schematics.mjs';
+import {rushChatRoutes} from './rush_chat.mjs';
 const MAX_BYTES = 32 * 1024 * 1024;
 const HEADER_BYTES = 4096;          // PE headers must sit inside the first 4 KiB.
 const HEADERS_TIMEOUT_MS = 30000;   // Upstream must start answering within this.
@@ -78,6 +80,10 @@ export function createWorker(fetchUpstream = fetch) {
     async fetch(request, env) {
       const patreonResponse = await patreonRoutes(request,env);
       if (patreonResponse) return patreonResponse;
+      const sharedResponse = await sharedSchematicRoutes(request,env);
+      if (sharedResponse) return sharedResponse;
+      const chatResponse = await rushChatRoutes(request,env);
+      if (chatResponse) return chatResponse;
       const betaResponse = await betaRoutes(request,env);
       if (betaResponse) return betaResponse;
       const betaDownload=new URL(request.url).pathname==='/beta/client';
